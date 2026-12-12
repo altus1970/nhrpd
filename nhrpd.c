@@ -1,4 +1,4 @@
-﻿/* ###### part 1 (hardened) ##### */
+/* ###### PART 1 OF 6: HEADERS, CONSTANTS & WIRE STRUCTS ##### */
 #include <sys/cdefs.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -36,9 +36,7 @@
 
 extern char **environ;
 
-/* =========================================================================
- * 1. RFC 2332 NHRP & GRE WIRE DEFINITIONS (CISCO DMVPN COMPATIBLE)
- * ========================================================================= */
+/* RFC 2332 NHRP & GRE Wire Definitions (Cisco DMVPN Phase 3) */
 #define ETHERTYPE_IPV4          0x0800
 #define ETHERTYPE_NHRP          0x2001
 #define ETHERTYPE_MPLS_UC       0x8847
@@ -53,21 +51,20 @@ extern char **environ;
 #define NHRP_PKT_PURGE_REQ      5
 #define NHRP_PKT_PURGE_REP      6
 #define NHRP_PKT_ERR_IND        7
+#define NHRP_PKT_TRAFFIC_IND    8   /* Cisco DMVPN Phase 3 Redirect */
 
-/* CIE flags (RFC 2332 Section 5.2) */
-#define NHRP_CIE_FLAG_U         0x80    /* Uniqueness */
-#define NHRP_CIE_FLAG_N         0x40    /* Non-caching */
+#define NHRP_CIE_FLAG_U         0x80
+#define NHRP_CIE_FLAG_N         0x40
 
-/* Timers & sizing defaults (tune/document when enabling IPsec over public WAN) */
 #define NHRP_DEFAULT_HOLD_SEC   90
 #define PEER_TTL_SEC            90
 #define HOLD_TTL_SEC            5
 #define MAX_GRE_FRAME_BYTES     2048
-#define DEFAULT_PUBLIC_TUN_MTU  1380    /* Leaves headroom for GRE + ESP + NAT-T */
+#define DEFAULT_PUBLIC_TUN_MTU  1380
 
 struct gre_hdr {
-    uint16_t flags_ver;     /* 0x0000 for basic GRE without key/seq/csum */
-    uint16_t protocol;      /* htons(0x0800) or htons(0x2001) */
+    uint16_t flags_ver;
+    uint16_t protocol;
 } __packed;
 
 struct nhrp_fixed_hdr {
@@ -94,22 +91,20 @@ struct nhrp_mand_ipv4 {
     uint32_t dst_proto;
 } __packed;
 
-/* IPv4 Client Information Entry (CIE) for Cisco/RFC 2332 compatibility */
 struct nhrp_cie_ipv4 {
-    uint8_t  code;          /* 0 = OK / non-zero error code in replies */
-    uint8_t  prefix_len;    /* Overlay prefix length (e.g., 24 or 32) */
+    uint8_t  code;
+    uint8_t  prefix_len;
     uint16_t unused;
-    uint16_t mtu;           /* Tunnel MTU */
-    uint16_t holding_time;  /* Seconds */
-    uint32_t nbma_addr;     /* Peer NBMA IPv4 address */
+    uint16_t mtu;
+    uint16_t holding_time;
+    uint32_t nbma_addr;
     uint32_t nbma_subaddr;
-    uint32_t proto_addr;    /* Peer overlay/tunnel IPv4 address */
-    uint8_t  pref;          /* Preference */
-    uint8_t  flags;         /* NHRP_CIE_FLAG_* */
-    uint16_t addr_len;      /* Optional/reserved in RFC 2332 IPv4 CIE */
+    uint32_t proto_addr;
+    uint8_t  pref;
+    uint8_t  flags;
+    uint16_t addr_len;
 } __packed;
-
-/* Forward declarations */
+/* ###### PART 2 OF 6: LPM PEER CACHE & HOLD QUEUE ##### */
 static void send_gre_ipv4(int gre_sock, struct in_addr dst_nbma,
     const void *ip_pkt, size_t ip_len);
 static void hold_flush(int gre_sock, struct in_addr dst_ip,
@@ -120,21 +115,35 @@ fmt_ipv4(struct in_addr addr, char *buf, size_t buflen)
 {
     if (buf == NULL || buflen == 0)
         return "";
-    if (inet_ntop(AF_INET, &addr, buf, buflen) == NULL) {
+    if (inet_ntop(AF_INET, &addr, buf, buflen) == NULL)
         snprintf(buf, buflen, "<invalid>");
-    }
     return buf;
 }
 
-/* =========================================================================
- * 2. IN-MEMORY NHRP PEER CACHE (Tunnel IP -> Outer NBMA IP)
- * ========================================================================= */
-#define MAX_PEERS 64
+static uint32_t
+prefix_to_mask_net(uint8_t prefix_len)
+{
+    if (prefix_len == 0)
+        return 0U;
+    if (prefix_len >= 32)
+        return 0xFFFFFFFFU;
+    return htonl(0xFFFFFFFFU << (32 - prefix_len));
+}
+
+static int
+ip_in_cidr(struct in_addr ip, struct in_addr net, uint8_t prefix_len)
+{
+    uint32_t mask = prefix_to_mask_net(prefix_len);
+    return (ip.s_addr & mask) == (net.s_addr & mask);
+}
+
+#define MAX_PEERS 128
 
 struct nhrp_peer {
     int            active;
-    struct in_addr tun_ip;      /* Inner overlay IP (e.g. 10.255.255.2) */
-    struct in_addr nbma_ip;     /* Outer NBMA IP (or NAT-translated peer IP) */
+    int            is_shortcut; /* 0 = Tunnel endpoint (/32), 1 = Behind-spoke LAN */
+    struct in_addr tun_ip;      /* Overlay IP or LAN network address */
+    struct in_addr nbma_ip;     /* Outer NBMA IP */
     uint8_t        prefix_len;
     uint16_t       mtu;
     time_t         last_seen;
@@ -175,12 +184,10 @@ hold_enqueue(struct in_addr dst_ip, const void *pkt, size_t len)
     int slot = -1;
 
     for (int i = 0; i < MAX_HOLD; i++) {
-        if (hold_queue[i].active && (now - hold_queue[i].queued_at > HOLD_TTL_SEC)) {
+        if (hold_queue[i].active && (now - hold_queue[i].queued_at > HOLD_TTL_SEC))
             hold_queue[i].active = 0;
-        }
-        if (!hold_queue[i].active && slot < 0) {
+        if (!hold_queue[i].active && slot < 0)
             slot = i;
-        }
     }
 
     if (slot >= 0) {
@@ -212,432 +219,6 @@ hold_flush(int gre_sock, struct in_addr dst_ip, struct in_addr nbma_ip)
             hold_queue[i].active = 0;
             printf("[QUEUE] Flushed held packet for %s\n", d_str);
         }
-    }
-}
-
-static struct nhrp_peer *
-cache_lookup(struct in_addr tun_ip)
-{
-    time_t now = time(NULL);
-    for (int i = 0; i < MAX_PEERS; i++) {
-        if (!peer_cache[i].active)
-            continue;
-        if (peer_is_expired(&peer_cache[i], now)) {
-            peer_cache[i].active = 0;
-            continue;
-        }
-        if (peer_cache[i].tun_ip.s_addr == tun_ip.s_addr) {
-            return &peer_cache[i];
-        }
-    }
-    return NULL;
-}
-
-static void
-cache_remove(struct in_addr tun_ip)
-{
-    for (int i = 0; i < MAX_PEERS; i++) {
-        if (peer_cache[i].active && peer_cache[i].tun_ip.s_addr == tun_ip.s_addr) {
-            peer_cache[i].active = 0;
-        }
-    }
-}
-
-static void
-cache_update(struct in_addr tun_ip, struct in_addr nbma_ip,
-    uint8_t prefix_len, uint16_t mtu, uint16_t hold_sec)
-{
-    time_t now = time(NULL);
-    uint16_t effective_hold = (hold_sec > 0) ? hold_sec : NHRP_DEFAULT_HOLD_SEC;
-
-    struct nhrp_peer *p = cache_lookup(tun_ip);
-    if (!p) {
-        for (int i = 0; i < MAX_PEERS; i++) {
-            if (!peer_cache[i].active || peer_is_expired(&peer_cache[i], now)) {
-                p = &peer_cache[i];
-                memset(p, 0, sizeof(*p));
-                p->active = 1;
-                break;
-            }
-        }
-    }
-    if (!p) {
-        fprintf(stderr, "[CACHE] Table full!\n");
-        return;
-    }
-
-    int changed = (p->nbma_ip.s_addr != nbma_ip.s_addr) ||
-        (p->tun_ip.s_addr != tun_ip.s_addr);
-
-    p->tun_ip     = tun_ip;
-    p->nbma_ip    = nbma_ip;
-    p->prefix_len = prefix_len;
-    p->mtu        = mtu;
-    p->last_seen  = now;
-    p->expires_at = now + (time_t)effective_hold;
-
-    if (changed) {
-        char t_str[INET_ADDRSTRLEN], n_str[INET_ADDRSTRLEN];
-        fmt_ipv4(tun_ip, t_str, sizeof(t_str));
-        fmt_ipv4(nbma_ip, n_str, sizeof(n_str));
-        printf("[CACHE] Mapped Tunnel %s -> NBMA %s (hold=%us)\n",
-            t_str, n_str, (unsigned)effective_hold);
-    }
-}
-/* ###### part 2 (hardened + MPLS GRE support) ##### */
-/* =========================================================================
- * 3. CHECKSUM & NHRP PACKET TRANSMISSION HELPERS
- * ========================================================================= */
-static uint16_t
-in_cksum(const void *buf, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)buf;
-    uint32_t sum = 0;
-
-    while (len > 1) {
-        uint16_t word;
-        memcpy(&word, p, sizeof(word));
-        sum += word;
-        p += 2;
-        len -= 2;
-    }
-    if (len == 1) {
-        uint16_t odd = 0;
-        *(uint8_t *)&odd = *p;
-        sum += odd;
-    }
-    sum = (sum >> 16) + (sum & 0xffffU);
-    sum += (sum >> 16);
-    return (uint16_t)(~sum);
-}
-
-static void
-send_nhrp_ctrl_cie(int gre_sock, struct in_addr dst_nbma, uint8_t pkt_type,
-    uint32_t req_id, struct in_addr src_nbma,
-    struct in_addr src_proto, struct in_addr dst_proto,
-    uint8_t cie_prefix_len, uint16_t cie_mtu, uint16_t hold_sec,
-    uint8_t cie_flags)
-{
-    struct {
-        struct gre_hdr        gre;
-        struct nhrp_fixed_hdr hdr;
-        struct nhrp_mand_ipv4 mand;
-        struct nhrp_cie_ipv4  cie;
-    } __packed pkt;
-
-    memset(&pkt, 0, sizeof(pkt));
-
-    size_t nhrp_body_len = sizeof(pkt.hdr) + sizeof(pkt.mand) + sizeof(pkt.cie);
-    if (nhrp_body_len > UINT16_MAX)
-        return;
-
-    pkt.gre.flags_ver = 0;
-    pkt.gre.protocol  = htons(ETHERTYPE_NHRP);
-
-    pkt.hdr.afn           = htons(NHRP_AFN_IP);
-    pkt.hdr.pro_type      = htons(ETHERTYPE_IPV4);
-    pkt.hdr.hop_count     = 255;
-    pkt.hdr.pktsz         = htons((uint16_t)nhrp_body_len);
-    pkt.hdr.checksum      = 0;
-    pkt.hdr.ext_offset    = 0;
-    pkt.hdr.version       = NHRP_VERSION_1;
-    pkt.hdr.type          = pkt_type;
-    pkt.hdr.src_nbma_tl   = 4;
-    pkt.hdr.src_nbma_subl = 0;
-
-    pkt.mand.src_proto_len = 4;
-    pkt.mand.dst_proto_len = 4;
-    pkt.mand.flags         = htons(0x8000);
-    pkt.mand.request_id    = htonl(req_id);
-    pkt.mand.src_nbma      = src_nbma.s_addr;
-    pkt.mand.src_proto     = src_proto.s_addr;
-    pkt.mand.dst_proto     = dst_proto.s_addr;
-
-    pkt.cie.code         = 0;
-    pkt.cie.prefix_len   = cie_prefix_len;
-    pkt.cie.unused       = 0;
-    pkt.cie.mtu          = htons(cie_mtu);
-    pkt.cie.holding_time = htons(hold_sec);
-    pkt.cie.nbma_addr    = src_nbma.s_addr;
-    pkt.cie.nbma_subaddr = 0;
-    pkt.cie.proto_addr   = src_proto.s_addr;
-    pkt.cie.pref         = 0;
-    pkt.cie.flags        = cie_flags;
-    pkt.cie.addr_len     = 0;
-
-    pkt.hdr.checksum = in_cksum(&pkt.hdr, nhrp_body_len);
-
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_len    = sizeof(dst);
-    dst.sin_family = AF_INET;
-    dst.sin_addr   = dst_nbma;
-
-    if (sendto(gre_sock, &pkt, sizeof(pkt), 0,
-        (const struct sockaddr *)&dst, sizeof(dst)) < 0) {
-        perror("sendto(NHRP)");
-    }
-}
-
-static void
-send_nhrp_ctrl(int gre_sock, struct in_addr dst_nbma, uint8_t pkt_type,
-    uint32_t req_id, struct in_addr src_nbma,
-    struct in_addr src_proto, struct in_addr dst_proto)
-{
-    send_nhrp_ctrl_cie(gre_sock, dst_nbma, pkt_type, req_id,
-        src_nbma, src_proto, dst_proto,
-        32, DEFAULT_PUBLIC_TUN_MTU, NHRP_DEFAULT_HOLD_SEC, NHRP_CIE_FLAG_U);
-}
-
-/* Encapsulate a raw IPv4 packet inside GRE and transmit to peer's NBMA IP */
-static void
-send_gre_ipv4(int gre_sock, struct in_addr dst_nbma,
-    const void *ip_pkt, size_t ip_len)
-{
-    if (ip_pkt == NULL || ip_len == 0)
-        return;
-    if (ip_len > MAX_GRE_FRAME_BYTES - sizeof(struct gre_hdr))
-        return;
-
-    uint8_t frame[MAX_GRE_FRAME_BYTES];
-    struct gre_hdr *gre = (struct gre_hdr *)frame;
-    gre->flags_ver = 0;
-    gre->protocol  = htons(ETHERTYPE_IPV4);
-    memcpy(frame + sizeof(struct gre_hdr), ip_pkt, ip_len);
-
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_len    = sizeof(dst);
-    dst.sin_family = AF_INET;
-    dst.sin_addr   = dst_nbma;
-
-    if (sendto(gre_sock, frame, sizeof(struct gre_hdr) + ip_len, 0,
-        (const struct sockaddr *)&dst, sizeof(dst)) < 0) {
-        perror("sendto(GRE-IPv4)");
-    }
-}
-
-/* Validate MPLS label stack has at least one 4-byte entry and a Bottom-of-Stack bit */
-static int
-mpls_stack_valid(const uint8_t *buf, size_t len)
-{
-    if (buf == NULL || len < 4)
-        return 0;
-
-    /* Cap label walk to a reasonable depth (e.g., 8 labels = 32 bytes) */
-    size_t max_walk = (len < 32) ? len : 32;
-    for (size_t off = 0; off + 4 <= max_walk; off += 4) {
-        uint32_t lse_net;
-        memcpy(&lse_net, buf + off, sizeof(lse_net));
-        if ((ntohl(lse_net) & MPLS_BOS_MASK_NET) != 0) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Encapsulate an MPLS label stack + payload inside GRE (0x8847) */
-static void
-send_gre_mpls(int gre_sock, struct in_addr dst_nbma,
-    const void *mpls_pkt, size_t mpls_len)
-{
-    if (mpls_pkt == NULL || mpls_len < 4)
-        return;
-    if (mpls_len > MAX_GRE_FRAME_BYTES - sizeof(struct gre_hdr))
-        return;
-    if (!mpls_stack_valid((const uint8_t *)mpls_pkt, mpls_len))
-        return;
-
-    uint8_t frame[MAX_GRE_FRAME_BYTES];
-    struct gre_hdr *gre = (struct gre_hdr *)frame;
-    gre->flags_ver = 0;
-    gre->protocol  = htons(ETHERTYPE_MPLS_UC);
-    memcpy(frame + sizeof(struct gre_hdr), mpls_pkt, mpls_len);
-
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_len    = sizeof(dst);
-    dst.sin_family = AF_INET;
-    dst.sin_addr   = dst_nbma;
-
-    if (sendto(gre_sock, frame, sizeof(struct gre_hdr) + mpls_len, 0,
-        (const struct sockaddr *)&dst, sizeof(dst)) < 0) {
-        perror("sendto(GRE-MPLS)");
-    }
-}
-
-/* Replicate multicast packets (e.g. OSPF 224.0.0.5) to known peers */
-static void
-send_gre_multicast(int gre_sock, const void *ip_pkt, size_t ip_len)
-{
-    time_t now = time(NULL);
-    for (int i = 0; i < MAX_PEERS; i++) {
-        if (!peer_cache[i].active)
-            continue;
-        if (peer_is_expired(&peer_cache[i], now)) {
-            peer_cache[i].active = 0;
-            continue;
-        }
-        send_gre_ipv4(gre_sock, peer_cache[i].nbma_ip, ip_pkt, ip_len);
-    }
-}
-
-/* =========================================================================
- * 4. PROCESS INCOMING NHRP CONTROL FRAMES (CISCO & RFC 2332 COMPATIBLE)
- * ========================================================================= */
-static int
-same_overlay_subnet(struct in_addr a, struct in_addr b, struct in_addr mask)
-{
-    return (a.s_addr & mask.s_addr) == (b.s_addr & mask.s_addr);
-}
-
-static void
-handle_nhrp_ctrl(int gre_sock, int is_hub, int strict_nbma_match,
-    struct in_addr my_nbma, struct in_addr my_tun,
-    struct in_addr tun_mask, uint8_t my_prefix_len,
-    uint16_t my_mtu, struct in_addr hub_nbma,
-    struct in_addr outer_src, const uint8_t *nhrp_raw, size_t nhrp_len)
-{
-    const size_t base_len = sizeof(struct nhrp_fixed_hdr) + sizeof(struct nhrp_mand_ipv4);
-    if (nhrp_raw == NULL || nhrp_len < base_len)
-        return;
-
-    const struct nhrp_fixed_hdr *hdr = (const struct nhrp_fixed_hdr *)nhrp_raw;
-    const struct nhrp_mand_ipv4 *mand =
-        (const struct nhrp_mand_ipv4 *)(nhrp_raw + sizeof(struct nhrp_fixed_hdr));
-
-    uint16_t pktsz = ntohs(hdr->pktsz);
-    char o_str[INET_ADDRSTRLEN];
-    fmt_ipv4(outer_src, o_str, sizeof(o_str));
-
-    /* 1. Verify RFC 2332 header constants and packet bounds */
-    if (ntohs(hdr->afn) != NHRP_AFN_IP ||
-        ntohs(hdr->pro_type) != ETHERTYPE_IPV4 ||
-        hdr->version != NHRP_VERSION_1 ||
-        hdr->src_nbma_tl != 4 ||
-        mand->src_proto_len != 4 ||
-        mand->dst_proto_len != 4 ||
-        pktsz < base_len ||
-        (size_t)pktsz > nhrp_len) {
-        fprintf(stderr, "[SEC] Dropped malformed NHRP header from %s\n", o_str);
-        return;
-    }
-
-    /* 2. Verify NHRP checksum across full pktsz */
-    if (in_cksum(nhrp_raw, pktsz) != 0) {
-        fprintf(stderr, "[SEC] Dropped bad NHRP checksum from %s\n", o_str);
-        return;
-    }
-
-    struct in_addr src_nbma  = { .s_addr = mand->src_nbma };
-    struct in_addr src_proto = { .s_addr = mand->src_proto };
-    struct in_addr dst_proto = { .s_addr = mand->dst_proto };
-    uint32_t req_id          = ntohl(mand->request_id);
-
-    /* Optional first IPv4 CIE if trailing bytes are present before extensions */
-    uint8_t  cie_prefix = 32;
-    uint16_t cie_mtu    = my_mtu;
-    uint16_t cie_hold   = NHRP_DEFAULT_HOLD_SEC;
-
-    uint16_t ext_off = ntohs(hdr->ext_offset);
-    size_t cie_region_end = (ext_off > base_len && ext_off <= pktsz)
-        ? (size_t)ext_off
-        : (size_t)pktsz;
-
-    if (cie_region_end >= base_len + sizeof(struct nhrp_cie_ipv4)) {
-        const struct nhrp_cie_ipv4 *cie =
-            (const struct nhrp_cie_ipv4 *)(nhrp_raw + base_len);
-        if (cie->prefix_len <= 32)
-            cie_prefix = cie->prefix_len;
-        if (ntohs(cie->mtu) >= 68 && ntohs(cie->mtu) <= 9000)
-            cie_mtu = ntohs(cie->mtu);
-        cie_hold = ntohs(cie->holding_time);
-    }
-
-    /* Reject unspecified or multicast NBMA/tunnel addresses */
-    if (src_nbma.s_addr == INADDR_ANY || IN_MULTICAST(ntohl(src_nbma.s_addr)) ||
-        src_proto.s_addr == INADDR_ANY || IN_MULTICAST(ntohl(src_proto.s_addr))) {
-        return;
-    }
-
-    /* Ignore NHRP frames belonging to another overlay subnet/interface */
-    if (!same_overlay_subnet(src_proto, my_tun, tun_mask)) {
-        return;
-    }
-
-    char s_tun[INET_ADDRSTRLEN], s_nbma[INET_ADDRSTRLEN], d_tun[INET_ADDRSTRLEN];
-    fmt_ipv4(src_proto, s_tun, sizeof(s_tun));
-    fmt_ipv4(src_nbma, s_nbma, sizeof(s_nbma));
-    fmt_ipv4(dst_proto, d_tun, sizeof(d_tun));
-
-    switch (hdr->type) {
-    case NHRP_PKT_REGISTER_REQ:
-        if (!is_hub) {
-            fprintf(stderr, "[SEC] Rejected REGISTER_REQ on spoke from %s\n", o_str);
-            return;
-        }
-        if (strict_nbma_match && outer_src.s_addr != src_nbma.s_addr) {
-            fprintf(stderr, "[SEC] Rejected REGISTER_REQ NBMA mismatch from %s\n", o_str);
-            return;
-        }
-        printf("[NHRP] Recv REGISTER_REQ from %s (NBMA %s)\n", s_tun, s_nbma);
-        cache_update(src_proto, src_nbma, cie_prefix, cie_mtu, cie_hold);
-        send_nhrp_ctrl_cie(gre_sock, src_nbma, NHRP_PKT_REGISTER_REP,
-            req_id, my_nbma, my_tun, src_proto,
-            my_prefix_len, my_mtu, cie_hold, NHRP_CIE_FLAG_U);
-        break;
-
-    case NHRP_PKT_REGISTER_REP:
-        if (is_hub || outer_src.s_addr != hub_nbma.s_addr) {
-            fprintf(stderr, "[SEC] Rejected REGISTER_REP from %s\n", o_str);
-            return;
-        }
-        printf("[NHRP] Recv REGISTER_REP from Hub %s (NBMA %s)\n", s_tun, s_nbma);
-        cache_update(src_proto, src_nbma, cie_prefix, cie_mtu, cie_hold);
-        hold_flush(gre_sock, src_proto, src_nbma);
-        break;
-
-    case NHRP_PKT_RESOLUTION_REQ:
-        if (strict_nbma_match && outer_src.s_addr != src_nbma.s_addr) {
-            fprintf(stderr, "[SEC] Rejected RESOLUTION_REQ NBMA mismatch from %s\n", o_str);
-            return;
-        }
-        printf("[NHRP] Recv RESOLUTION_REQ from %s asking for %s\n", s_tun, d_tun);
-        cache_update(src_proto, src_nbma, cie_prefix, cie_mtu, cie_hold);
-
-        if (dst_proto.s_addr == my_tun.s_addr) {
-            send_nhrp_ctrl_cie(gre_sock, src_nbma, NHRP_PKT_RESOLUTION_REP,
-                req_id, my_nbma, my_tun, src_proto,
-                my_prefix_len, my_mtu, NHRP_DEFAULT_HOLD_SEC, NHRP_CIE_FLAG_U);
-        } else if (is_hub) {
-            struct nhrp_peer *target = cache_lookup(dst_proto);
-            if (target) {
-                char t_nbma[INET_ADDRSTRLEN];
-                fmt_ipv4(target->nbma_ip, t_nbma, sizeof(t_nbma));
-                printf("[HUB] Answering %s: %s is at NBMA %s\n", s_tun, d_tun, t_nbma);
-                send_nhrp_ctrl_cie(gre_sock, src_nbma, NHRP_PKT_RESOLUTION_REP,
-                    req_id, target->nbma_ip, target->tun_ip, src_proto,
-                    target->prefix_len, target->mtu, NHRP_DEFAULT_HOLD_SEC,
-                    NHRP_CIE_FLAG_U);
-            } else {
-                printf("[HUB] Target %s not registered yet\n", d_tun);
-            }
-        }
-        break;
-
-    case NHRP_PKT_RESOLUTION_REP:
-        if (is_hub || outer_src.s_addr != hub_nbma.s_addr) {
-            fprintf(stderr, "[SEC] Rejected untrusted RESOLUTION_REP from %s\n", o_str);
-            return;
-        }
-        printf("[NHRP] Recv RESOLUTION_REP: %s is at NBMA %s!\n", s_tun, s_nbma);
-        cache_update(src_proto, src_nbma, cie_prefix, cie_mtu, cie_hold);
-        hold_flush(gre_sock, src_proto, src_nbma);
-        break;
-
-    default:
-        printf("[NHRP] Unknown packet type %u\n", hdr->type);
-        break;
     }
 }
 /* ###### PART 3 OF 7: LPM CACHE & CISCO TYPE 9 AUTH EXTENSION ##### */
