@@ -121,6 +121,6 @@ man 8 nhrpd
 
 ## Credits & License
 
-* **Author & Maintainer:** Chris Branton (`https://github.com<your-github-username>/nhrpd`)
+* **Author & Maintainer:** Chris Branton (`https://github.com/altus1970/nhrpd`)
 * **Acknowledgments:** Core C implementation and manual page developed with assistance from Google Gemini.
 * **License:** Released under the **2-Clause BSD License**. See [`LICENSE`](LICENSE) for details.
