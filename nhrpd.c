@@ -1017,7 +1017,7 @@ setup_tun(const char *ifname, struct in_addr my_tun, int prefix_len, int tun_mtu
         return -1;
     }
 
-#if defined(__NetBSD__)
+#if defined(__NetBSD__) || defined(__OpenBSD__)
     char *const link_argv[] = {
         "ifconfig", (char *)(uintptr_t)ifname, "link0", "up", NULL
     };
@@ -1025,6 +1025,7 @@ setup_tun(const char *ifname, struct in_addr my_tun, int prefix_len, int tun_mtu
         close(tun_fd);
         return -1;
     }
+
 #elif defined(__FreeBSD__)
     int enable = 1;
     if (ioctl(tun_fd, TUNSIFHEAD, &enable) < 0 ||
@@ -1071,8 +1072,10 @@ setup_tun(const char *ifname, struct in_addr my_tun, int prefix_len, int tun_mtu
 
     if (run_cmd("/sbin/route",
         (char *const[]){"route", "add", "-host", ip_str, "127.0.0.1", NULL}) != 0) {
+#if !defined(__OpenBSD__)
         close(tun_fd);
         return -1;
+#endif
     }
 
     if (prefix_len < 32) {
@@ -1171,6 +1174,9 @@ main(int argc, char *argv[])
     uint8_t my_lan_prefix = 24;
     int ch;
 
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+
     while ((ch = getopt(argc, argv, "nm:s:a:")) != -1) {
         switch (ch) {
         case 'n': strict_nbma_match = 0; break;
@@ -1203,7 +1209,7 @@ main(int argc, char *argv[])
         usage(argv[-optind]);
 
     const char *ifname = argv[1];
-    struct in_addr my_nbma, my_tun, hub_nbma = {0}, hub_tun = {0};
+    struct in_addr my_nbma = {0}, my_tun = {0}, hub_nbma = {0}, hub_tun = {0};
     int prefix_len = 24;
 
     if (inet_pton(AF_INET, argv[2], &my_nbma) != 1 ||
