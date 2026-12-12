@@ -1,0 +1,209 @@
+.\" $NetBSD$
+.\"
+.\" Copyright (c) 2026 [Your Name or Handle]
+.\" All rights reserved.
+.\"
+.Dd December 12, 2026
+.Dt NHRPD 8
+.Os
+.Sh NAME
+.Nm nhrpd
+.Nd lightweight Next Hop Resolution Protocol (NHRP) and mGRE daemon
+.Sh SYNOPSIS
+.Nm
+.Op Fl n
+.Op Fl m Ar mtu
+.Op Fl a Ar key
+.Cm hub
+.Ar tunX
+.Ar my_nbma_ip
+.Ar my_tun_ip Ns Op / Ns Ar prefix
+.Nm
+.Op Fl n
+.Op Fl m Ar mtu
+.Op Fl a Ar key
+.Op Fl s Ar lan_cidr
+.Cm spoke
+.Ar tunX
+.Ar my_nbma_ip
+.Ar my_tun_ip Ns Op / Ns Ar prefix
+.Ar hub_nbma_ip
+.Ar hub_tun_ip
+.Sh DESCRIPTION
+The
+.Nm
+daemon implements RFC 2332 Next Hop Resolution Protocol (NHRP) over multipoint
+GRE (mGRE) with Cisco DMVPN Phase 1\(en3 interoperability, multicast replication,
+and MPLS-over-GRE encapsulation.
+.Pp
+At startup,
+.Nm
+configures the specified
+.Xr tun 4
+interface, binds a raw
+.Dv IPPROTO_GRE
+socket to
+.Ar my_nbma_ip ,
+chroots into
+.Pa /var/chroot/nhrpd- Ns Ar tunX ,
+and drops root privileges to the unprivileged
+.Ql nobody
+user before processing network traffic.
+.Sh OPTIONS
+.Bl -tag -width Ds
+.It Fl a Ar key
+Enable Cisco Type 9 NHRP authentication using the cleartext shared secret
+.Ar key
+(up to 8 characters).
+Must match
+.Ql ip nhrp authentication
+if configured on peer routers.
+.It Fl m Ar mtu
+Set the overlay tunnel interface MTU in bytes (valid range: 576\(en9000).
+Defaults to 1380 to leave headroom for GRE and IPsec encapsulation.
+.It Fl n
+Allow packets whose outer IPv4 source address differs from the NHRP
+.Va src_nbma
+field.
+Required when spokes operate behind NAT or IPsec NAT-Traversal.
+.It Fl s Ar lan_cidr
+Spoke mode only.
+Advertise a behind-spoke local subnet (for example,
+.Li 192.168.10.0/24 )
+so remote spokes can establish direct DMVPN Phase 3 shortcut tunnels upon
+receiving an NHRP Traffic Indication from the hub.
+.El
+.Sh FILES
+.Bl -tag -width "/var/run/nhrpd-tunX.pid" -compact
+.It Pa /dev/tunX
+Tunnel network device opened prior to privilege drop.
+.It Pa /var/chroot/nhrpd-tunX
+Empty chroot directory created automatically by the
+.Xr rc.d 8
+script for privilege separation.
+.It Pa /var/run/nhrpd-tunX.pid
+Process ID file for each running tunnel instance.
+.It Pa /var/log/nhrpd-tunX.log
+Daemon output log when started without
+.Xr daemon 8 .
+.It Pa /etc/rc.conf
+System startup configuration file.
+.El
+.Sh EXAMPLES
+Start a single DMVPN Spoke at boot in
+.Pa /etc/rc.conf :
+.Bd -literal -offset indent
+nhrpd=YES
+nhrpd_flags="-a cisco123 -s 192.168.10.0/24 \e
+    spoke tun0 10.0.0.20 10.255.255.2/24 10.0.0.10 10.255.255.1"
+.Ed
+.Pp
+Run multiple tunnel instances (for example, dual-hub DMVPN on
+.Li tun0
+and
+.Li tun1 )
+in
+.Pa /etc/rc.conf :
+.Bd -literal -offset indent
+nhrpd=YES
+nhrpd_interfaces="tun0 tun1"
+nhrpd_tun0_flags="-a cisco123 \e
+    spoke tun0 10.0.0.20 10.255.1.2/24 10.0.0.10 10.255.1.1"
+nhrpd_tun1_flags="-a cisco123 \e
+    spoke tun1 10.0.0.20 10.255.2.2/24 10.0.0.11 10.255.2.1"
+.Ed
+.Sh DIAGNOSTICS
+Status messages are written to standard output and error (or
+.Pa /var/log/nhrpd-tunX.log
+when managed by
+.Xr rc.d 8 )
+using bracketed prefixes:
+.Bl -tag -width "[PHASE3]"
+.It Li [TUN] / [ROUTE]
+Confirms the
+.Xr tun 4
+interface IP address, netmask, and overlay subnet route were installed.
+If this fails, verify the daemon was started as root and
+.Ar tunX
+is not already in use.
+.It Li [START]
+Indicates the daemon has bound its GRE socket, entered its chroot jail, and
+dropped privileges to
+.Ql nobody .
+.It Li [NHRP] / [HUB]
+Logs NHRP Registration and Resolution requests and replies.
+.It Li [CACHE]
+Shows dynamic endpoint
+.Pq Li /32
+or Phase 3 shortcut CIDR mappings added or updated in the peer table.
+.It Li [PHASE3]
+Indicates a Traffic Indication redirect or direct spoke-to-spoke CIDR shortcut
+resolution took place.
+.It Li [SEC]
+Indicates an incoming NHRP packet was dropped due to a malformed header, invalid
+checksum, authentication key mismatch
+.Pq Fl a ,
+or outer NBMA source address mismatch (see
+.Fl n ) .
+.El
+.Sh CAVEATS
+.Bl -bullet
+.It
+.Sy Encryption:
+.Nm
+transmits raw GRE (IP protocol 47).
+Cisco Type 9 authentication
+.Pq Fl a
+uses a cleartext shared secret intended only to prevent misconfigured tunnels
+from cross-registering; it does not provide cryptographic security.
+Always protect WAN deployments with IPsec transport mode using
+.Xr racoon 8
+or
+.Xr ipsec 4 .
+.It
+.Sy Firewall Rules:
+Host firewalls (such as
+.Xr pf 4
+or
+.Xr npf 7 )
+must permit IP protocol 47 (GRE) between hub and spoke NBMA addresses, as well
+as UDP ports 500 and 4500 when using IPsec.
+.It
+.Sy Cisco Interoperability:
+Do not configure
+.Ql tunnel key
+on the Cisco
+.Li Tunnel
+interface, as
+.Nm
+uses standard 4-byte GRE headers without a key field.
+Note that
+.Ql ip nhrp network-id
+is locally significant on Cisco routers and does not need to match any flag in
+.Nm .
+.It
+.Sy Behind-Spoke Routing:
+When using
+.Fl s Ar lan_cidr
+for DMVPN Phase 3 shortcuts, ensure the operating system routing table directs
+remote LAN prefixes into
+.Ar tunX
+(either via a dynamic routing protocol such as OSPF/BGP or a static summary
+route) so outbound packets reach
+.Nm .
+.It
+.Sy NAT Mode Security:
+Enabling
+.Fl n
+disables strict outer-source IP verification on NHRP control frames.
+Only use
+.Fl n
+when outer packets are authenticated by IPsec.
+.El
+.Sh SEE ALSO
+.Xr ipsec 4 ,
+.Xr pf 4 ,
+.Xr tun 4 ,
+.Xr rc.conf 5 ,
+.Xr npf 7 ,
+.Xr racoon 8
