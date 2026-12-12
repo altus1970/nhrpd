@@ -34,9 +34,10 @@ install -m 0755 nhrpd /usr/local/sbin/nhrpd
 install -m 0644 nhrpd.8 /usr/local/man/man8/nhrpd.8
 ```
 For NetBSD
-`sh
+```sh
 install -m 0755 nhrpd /usr/pkg/sbin/nhrpd
 install -m 0644 nhrpd.8 /usr/pkg/man/man8/nhrpd.8
+```
 ---
 
 ## Quick Start Examples
