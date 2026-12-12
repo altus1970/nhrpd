@@ -28,12 +28,15 @@ cc -O2 -Wall -Wextra -o nhrpd nhrpd.c
 ```
 
 Install the binary and manual page manually (or use the `pkgsrc` package):
-
+For OpenBSD and FreeBSD
 ```sh
 install -m 0755 nhrpd /usr/local/sbin/nhrpd
 install -m 0644 nhrpd.8 /usr/local/man/man8/nhrpd.8
 ```
-
+For NetBSD
+`sh
+install -m 0755 nhrpd /usr/pkg/sbin/nhrpd
+install -m 0644 nhrpd.8 /usr/pkg/man/man8/nhrpd.8
 ---
 
 ## Quick Start Examples
